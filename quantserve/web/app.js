@@ -11,6 +11,7 @@
     proxyUrl: `${window.location.origin}/v1`,
     captures: [],
     sessions: [],
+    showSingleSessions: false,
     streamMode: "requests",
     summary: null,
     presets: [],
@@ -111,9 +112,6 @@
     $("empty-state").classList.toggle("hidden", hasData);
     $("workspace").classList.toggle("hidden", !hasData);
     $("mobile-tabs").classList.toggle("hidden", !hasData);
-    if ($("sessions-count-badge")) {
-      $("sessions-count-badge").textContent = sessTotal > 0 ? `(${sessTotal})` : "";
-    }
     const demoBtn = $("btn-demo");
     if (demoBtn) {
       demoBtn.classList.toggle("btn-primary", !hasData);
@@ -177,7 +175,9 @@
       const sign = s.est_monthly_savings_usd >= 0 ? "Save " : "+";
       $("kpi-savings").textContent = `${sign}${fmtUsd(Math.abs(s.est_monthly_savings_usd))}/mo`;
       $("kpi-savings").className = "kpi-value " + (s.est_monthly_savings_usd > 0 ? "accent-green" : "");
-      $("kpi-savings-pct").textContent = s.savings_pct ? `(${s.savings_pct > 0 ? "-" : "+"}${Math.abs(s.savings_pct)}%)` : "";
+      $("kpi-savings-pct").textContent = s.savings_pct
+        ? `(${Math.abs(s.savings_pct)}% ${s.savings_pct > 0 ? "cheaper" : "more"})`
+        : "";
       if (priceActionEl) {
         if (s.candidate_is_local) {
           priceActionEl.textContent = "Candidate: local ($0)";
@@ -444,28 +444,45 @@
     state.sessions = items || [];
     const el = $("session-list");
     if (!el) return;
-    if (!state.sessions.length) {
-      el.innerHTML = `<div class="inspector-empty">No agent sessions recorded yet. Send traffic with Hermes / OpenCode / Cline or set <code>X-QuantServe-Session</code>.</div>`;
+    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1 || Number(s.tool_calls || 0) > 0;
+    const multiCount = state.sessions.filter(isAgentSession).length;
+    const singleCount = state.sessions.length - multiCount;
+    if ($("single-sessions-count")) $("single-sessions-count").textContent = String(singleCount);
+    if ($("sessions-count-badge")) {
+      const shownCount = state.showSingleSessions ? state.sessions.length : multiCount;
+      $("sessions-count-badge").textContent = shownCount > 0 ? `(${shownCount})` : "";
+    }
+    const visible = state.showSingleSessions ? state.sessions : state.sessions.filter(isAgentSession);
+    if (!visible.length) {
+      el.innerHTML = singleCount > 0
+        ? `<div class="inspector-empty">No multi-turn agent or canary sessions yet.<br/>Check <strong>Show single-request calls (${singleCount})</strong> above to view one-shot API requests.</div>`
+        : `<div class="inspector-empty">No agent sessions recorded yet. Send traffic with Hermes / OpenCode / Cline or set <code>X-QuantServe-Session</code>.</div>`;
       return;
     }
-    el.innerHTML = state.sessions.map((s) => {
-      const routeCls = s.route === "canary" ? "ok" : "neutral";
-      const outIcon = s.outcome === "pass" ? "👍 pass" : (s.outcome === "fail" ? "👎 fail" : "unreviewed");
+    el.innerHTML = visible.map((s) => {
+      const isCanary = s.route === "canary";
+      const isSingle = !isCanary && Number(s.turns || 0) <= 1 && Number(s.tool_calls || 0) === 0;
+      const routeCls = isCanary ? "ok" : "neutral";
+      const routeLabel = isCanary ? "canary" : (isSingle ? "single request" : "primary");
+      const outIcon = s.outcome === "pass" ? "👍 task pass" : (s.outcome === "fail" ? "👎 task fail" : (isCanary ? "unreviewed" : "shadow only"));
+      const actionsHtml = isCanary
+        ? `<div class="session-outcome-btns">
+            <button type="button" class="btn btn-sm btn-ok" data-sess-mark="pass" data-sid="${esc(s.session_id)}" title="Mark this canary agent task as succeeded">👍 Task Pass</button>
+            <button type="button" class="btn btn-sm btn-bad" data-sess-mark="fail" data-sid="${esc(s.session_id)}" title="Mark this canary agent task as failed">👎 Task Fail</button>
+          </div>`
+        : `<div class="mono-muted" style="font-size:10.5px; margin-top:2px;">Served by primary (enable Canary Live Split &gt; 0 to grade end-to-end candidate tasks)</div>`;
       return `
         <div class="capture-row session-card" data-sid="${esc(s.session_id)}">
           <div class="row-top">
             <span class="row-id">${esc(s.session_id)}</span>
-            <span class="verdict-pill ${routeCls}">${esc(s.route)}</span>
+            <span class="verdict-pill ${routeCls}">${esc(routeLabel)}</span>
           </div>
           <div class="row-prompt">${esc(s.first_prompt || "(no user prompt)")}</div>
           <div class="row-meta">
             <span>${esc(s.model)} · ${s.turns} turn${s.turns === 1 ? "" : "s"} · ${s.tool_calls} tool${s.tool_calls === 1 ? "" : "s"}</span>
             <span>${esc(outIcon)}</span>
           </div>
-          <div class="session-outcome-btns">
-            <button type="button" class="btn btn-sm btn-ok" data-sess-mark="pass" data-sid="${esc(s.session_id)}">👍 Pass</button>
-            <button type="button" class="btn btn-sm btn-bad" data-sess-mark="fail" data-sid="${esc(s.session_id)}">👎 Fail</button>
-          </div>
+          ${actionsHtml}
         </div>`;
     }).join("");
     el.querySelectorAll("[data-sess-mark]").forEach((btn) => {
@@ -591,32 +608,94 @@
     }
   }
 
+  function shortPresetName(name, models = []) {
+    if (!name) return "";
+    if (/llama-swap/i.test(name) && models.length > 1) return "llama-swap";
+    return name.replace(/\s*\(Local\)\s*$/i, "").replace(/\s*\/\s*llama-swap/i, "").trim();
+  }
+
+  function renderModelChips(side, models, activeModel, providerHint = "") {
+    const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const box = $(`${pref}-model-chips`);
+    const dl = $(`${pref}-models`);
+    const list = (models || []).filter(Boolean);
+    if (dl) {
+      dl.innerHTML = list.map((m) => `<option value="${esc(m)}"></option>`).join("");
+    }
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = "";
+      box.classList.add("hidden");
+      return;
+    }
+    const visible = list.slice(0, 12);
+    const extra = list.length > visible.length ? `<span class="mono-muted">+${list.length - visible.length} more</span>` : "";
+    box.innerHTML = visible.map((m) =>
+      `<button type="button" class="model-chip${m === activeModel ? " active" : ""}" data-pick-model="${esc(m)}">${esc(m)}</button>`
+    ).join("") + extra;
+    box.classList.remove("hidden");
+    box.querySelectorAll("[data-pick-model]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const chosen = btn.dataset.pickModel;
+        $(`${pref}-model`).value = chosen;
+        $(`${pref}-model`).dispatchEvent(new Event("input", { bubbles: true }));
+        box.querySelectorAll(".model-chip").forEach((b) => b.classList.toggle("active", b.dataset.pickModel === chosen));
+        if (providerHint) {
+          const curLbl = $(`${pref}-label`).value.trim();
+          if (!curLbl || curLbl.includes("(")) {
+            $(`${pref}-label`).value = `${shortPresetName(providerHint, list)} (${chosen})`;
+          }
+        }
+        showToast(`Selected model ${chosen}`);
+      });
+    });
+  }
+
   function applyPreset(side, idxRaw) {
     if (idxRaw === "") return;
     const preset = state.presets[Number(idxRaw)];
     if (!preset) return;
     const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const prevUrl = $(`${pref}-url`).value.trim().replace(/\/+$/, "");
+    const prevModel = $(`${pref}-model`).value.trim();
+    const nextUrl = (preset.base_url || "").trim().replace(/\/+$/, "");
+    const isLocal = !preset.api_key_env && /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(nextUrl);
+
     $(`${pref}-url`).value = preset.base_url || "";
     $(`${pref}-env`).value = preset.api_key_env || "";
-    if (preset.default_model) {
-      $(`${pref}-model`).value = preset.default_model;
-      $(`${pref}-label`).value = `${preset.name} (${preset.default_model})`;
-    } else {
-      $(`${pref}-label`).value = preset.name;
-    }
-    const isLocal = !preset.api_key_env && /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(preset.base_url || "");
+    const keepPrevLocal = isLocal && prevModel && prevModel !== "local-model" && prevUrl === nextUrl;
+    const initialModel = keepPrevLocal ? prevModel : (preset.default_model && preset.default_model !== "local-model" ? preset.default_model : (prevModel || ""));
+    $(`${pref}-model`).value = initialModel;
+    const baseName = shortPresetName(preset.name);
+    const lblEl = $(`${pref}-label`);
+    lblEl.value = initialModel ? `${baseName} (${initialModel})` : baseName;
+    lblEl.dataset.autoLabel = "1";
+    lblEl.dataset.providerPrefix = baseName;
+    const inEl = $(`${pref}-in-price`);
+    const outEl = $(`${pref}-out-price`);
     if (isLocal) {
-      $(`${pref}-in-price`).value = "0";
-      $(`${pref}-out-price`).value = "0";
+      inEl.value = "0";
+      outEl.value = "0";
+      inEl.dataset.autoPrice = "1";
+      outEl.dataset.autoPrice = "1";
     } else {
-      const rates = lookupCatalogPrice(preset.default_model || "");
-      $(`${pref}-in-price`).value = rates ? rates[0] : "";
-      $(`${pref}-out-price`).value = rates ? rates[1] : "";
+      const rates = lookupCatalogPrice(initialModel || "");
+      inEl.value = rates ? rates[0] : "";
+      outEl.value = rates ? rates[1] : "";
+      inEl.dataset.autoPrice = "1";
+      outEl.dataset.autoPrice = "1";
     }
-    showToast(`Applied ${preset.name} preset`);
+    showToast(`Applied ${preset.name} preset — checking /v1/models…`);
+    // Immediately query /v1/models so local servers (e.g. llama-swap) and configured cloud providers
+    // populate the model dropdown & chips right away without overwriting real detected models.
+    testEndpointConnection(side, {
+      autoPickModel: isLocal || !initialModel,
+      preferredModel: keepPrevLocal ? prevModel : initialModel,
+      presetName: preset.name,
+    });
   }
 
-  async function testEndpointConnection(side) {
+  async function testEndpointConnection(side, opts = {}) {
     const pref = side === "primary" ? "cfg-p" : "cfg-c";
     const statusEl = $(side === "primary" ? "test-primary-status" : "test-candidate-status");
     statusEl.textContent = "Testing…";
@@ -630,19 +709,33 @@
           api_key_env: $(`${pref}-env`).value.trim(),
         }),
       });
-      const dl = $(`${pref}-models`);
-      if (dl && res.models && res.models.length) {
-        dl.innerHTML = res.models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+      const models = res.models || [];
+      let activeModel = $(`${pref}-model`).value.trim();
+      let modelFound = res.model_found;
+
+      if (res.ok && opts.autoPickModel && models.length) {
+        const prefM = opts.preferredModel || activeModel;
+        const chosen = (prefM && models.includes(prefM)) ? prefM : models[0];
+        activeModel = chosen;
+        modelFound = true;
+        $(`${pref}-model`).value = chosen;
+        const pName = shortPresetName(opts.presetName || $(`${pref}-label`).value.replace(/\s*\([^)]*\)\s*$/, ""), models);
+        if (pName) $(`${pref}-label`).value = `${pName} (${chosen})`;
       }
+
+      renderModelChips(side, models, activeModel, opts.presetName || "");
+
       if (res.catalog_prices && !$(`${pref}-in-price`).value && !$(`${pref}-out-price`).value) {
         $(`${pref}-in-price`).value = res.catalog_prices[0];
         $(`${pref}-out-price`).value = res.catalog_prices[1];
       }
       if (res.ok) {
-        const mNote = res.model_found === false ? " · ⚠ model not in /v1/models" : (res.models.length ? ` · ${res.models.length} model(s)` : "");
+        const mNote = modelFound === false
+          ? (models.length ? ` · ⚠ '${activeModel || "model"}' not in /v1/models — click one below` : " · ⚠ model not in /v1/models")
+          : (models.length ? ` · ${models.length} model(s): ${models.slice(0, 4).join(", ")}${models.length > 4 ? "…" : ""}` : "");
         const kNote = res.env_var ? ` · ${res.env_var} set` : (res.is_local ? " · local ($0)" : "");
         statusEl.textContent = `✓ Connected${mNote}${kNote}`;
-        statusEl.className = "conn-status " + (res.model_found === false ? "accent-amber" : "accent-green");
+        statusEl.className = "conn-status " + (modelFound === false ? "accent-amber" : "accent-green");
       } else {
         statusEl.textContent = `✗ ${res.error || "Check URL / API key"}`;
         statusEl.className = "conn-status accent-red";
@@ -657,6 +750,8 @@
     $("modal-config").classList.remove("hidden");
     if ($("test-primary-status")) $("test-primary-status").textContent = "";
     if ($("test-candidate-status")) $("test-candidate-status").textContent = "";
+    renderModelChips("primary", [], "");
+    renderModelChips("candidate", [], "");
     try {
       const { config, presets, pricing_catalog } = await api("/api/config");
       state.pricingCatalog = pricing_catalog || {};
@@ -668,6 +763,10 @@
       const pCat = lookupCatalogPrice(config.primary.model);
       $("cfg-p-in-price").value = config.primary.input_price_per_1m ?? (pCat ? pCat[0] : "");
       $("cfg-p-out-price").value = config.primary.output_price_per_1m ?? (pCat ? pCat[1] : "");
+      $("cfg-p-label").dataset.autoLabel = /\([^)]+\)\s*$/.test(config.primary.label || "") ? "1" : "0";
+      $("cfg-p-label").dataset.providerPrefix = (config.primary.label || "Primary").replace(/\s*\([^)]*\)\s*$/, "").trim();
+      $("cfg-p-in-price").dataset.autoPrice = config.primary.input_price_per_1m == null ? "1" : "0";
+      $("cfg-p-out-price").dataset.autoPrice = config.primary.output_price_per_1m == null ? "1" : "0";
       const c0 = (config.candidates && config.candidates[0]) || {};
       $("cfg-c-label").value = c0.label || "";
       $("cfg-c-url").value = c0.base_url || "";
@@ -677,6 +776,10 @@
       const cCat = cLocal ? [0, 0] : lookupCatalogPrice(c0.model);
       $("cfg-c-in-price").value = c0.input_price_per_1m ?? (cCat ? cCat[0] : "");
       $("cfg-c-out-price").value = c0.output_price_per_1m ?? (cCat ? cCat[1] : "");
+      $("cfg-c-label").dataset.autoLabel = /\([^)]+\)\s*$/.test(c0.label || "") ? "1" : "0";
+      $("cfg-c-label").dataset.providerPrefix = (c0.label || "Candidate").replace(/\s*\([^)]*\)\s*$/, "").trim();
+      $("cfg-c-in-price").dataset.autoPrice = c0.input_price_per_1m == null ? "1" : "0";
+      $("cfg-c-out-price").dataset.autoPrice = c0.output_price_per_1m == null ? "1" : "0";
       if ($("cfg-c-concurrency")) $("cfg-c-concurrency").value = c0.max_concurrency ?? "";
       $("cfg-sample").value = config.sample_rate;
       if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
@@ -801,11 +904,19 @@
       document.querySelectorAll("[data-stream-mode]").forEach((b) => b.classList.toggle("active", b.dataset.streamMode === state.streamMode));
       const isSess = state.streamMode === "sessions";
       if ($("requests-controls")) $("requests-controls").classList.toggle("hidden", isSess);
+      if ($("sessions-controls")) $("sessions-controls").classList.toggle("hidden", !isSess);
       $("capture-list").classList.toggle("hidden", isSess);
       if ($("session-list")) $("session-list").classList.toggle("hidden", !isSess);
       if (isSess) refreshSessions();
     });
   });
+
+  if ($("chk-show-single-sessions")) {
+    $("chk-show-single-sessions").addEventListener("change", (e) => {
+      state.showSingleSessions = !!e.target.checked;
+      renderSessions(state.sessions);
+    });
+  }
 
   document.querySelectorAll(".filter-pills .pill").forEach((p) => {
     p.addEventListener("click", () => {
@@ -838,6 +949,32 @@
   $("btn-discover").addEventListener("click", scanLocalServers);
   if ($("cfg-p-preset")) $("cfg-p-preset").addEventListener("change", (e) => applyPreset("primary", e.target.value));
   if ($("cfg-c-preset")) $("cfg-c-preset").addEventListener("change", (e) => applyPreset("candidate", e.target.value));
+  for (const side of ["primary", "candidate"]) {
+    const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const lblEl = $(`${pref}-label`);
+    const modEl = $(`${pref}-model`);
+    const inEl = $(`${pref}-in-price`);
+    const outEl = $(`${pref}-out-price`);
+    if (lblEl) lblEl.addEventListener("input", () => { lblEl.dataset.autoLabel = "0"; });
+    if (inEl) inEl.addEventListener("input", () => { inEl.dataset.autoPrice = "0"; });
+    if (outEl) outEl.addEventListener("input", () => { outEl.dataset.autoPrice = "0"; });
+    if (modEl) {
+      modEl.addEventListener("input", () => {
+        const m = modEl.value.trim();
+        if (lblEl && lblEl.dataset.autoLabel === "1") {
+          const prefix = lblEl.dataset.providerPrefix || lblEl.value.replace(/\s*\([^)]*\)\s*$/, "").trim() || (side === "primary" ? "Primary" : "Candidate");
+          lblEl.value = m ? `${prefix} (${m})` : prefix;
+        }
+        const urlVal = ($(`${pref}-url`)?.value || "").trim();
+        const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])/i.test(urlVal);
+        if (!isLocal && inEl && outEl && inEl.dataset.autoPrice === "1" && outEl.dataset.autoPrice === "1") {
+          const rates = lookupCatalogPrice(m);
+          inEl.value = rates ? rates[0] : "";
+          outEl.value = rates ? rates[1] : "";
+        }
+      });
+    }
+  }
   if ($("btn-test-primary")) $("btn-test-primary").addEventListener("click", () => testEndpointConnection("primary"));
   if ($("btn-test-candidate")) $("btn-test-candidate").addEventListener("click", () => testEndpointConnection("candidate"));
   const parseOptFloat = (id) => {
