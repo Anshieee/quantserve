@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from quantserve.workload.fingerprint import percentile
@@ -110,9 +110,28 @@ class CaptureStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._listeners: List[Callable[[str], None]] = []
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+
+    def add_change_listener(self, callback: Callable[[str], None]) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_change_listener(self, callback: Callable[[str], None]) -> None:
+        with self._lock:
+            self._listeners = [cb for cb in self._listeners if cb is not callback]
+
+    def _notify_change(self, kind: str) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(kind)
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -423,6 +442,7 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        self._notify_change("capture")
         return cid
 
     # --- Agent Sessions & Task-Level Outcomes ---
@@ -471,6 +491,7 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        self._notify_change("session")
 
     def set_session_outcome(
         self,
@@ -486,7 +507,10 @@ class CaptureStore:
                 (outcome, note, _utc_now_iso(), session_id),
             )
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated:
+            self._notify_change("session")
+        return updated
 
     def list_sessions(self, limit: int = 50, route: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock:
@@ -630,6 +654,7 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        self._notify_change("shadow")
         return rid
 
     def set_human_verdict(
@@ -653,7 +678,10 @@ class CaptureStore:
                     (verdict, note, capture_id),
                 )
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated:
+            self._notify_change("verdict")
+        return updated
 
     def clear_captures(self, session_tag: Optional[str] = None) -> int:
         with self._lock:
@@ -663,7 +691,9 @@ class CaptureStore:
                 cur = self._conn.execute("DELETE FROM captures")
                 self._conn.execute("DELETE FROM agent_sessions")
             self._conn.commit()
-            return cur.rowcount
+            deleted = cur.rowcount
+        self._notify_change("clear")
+        return deleted
 
     def list_ambiguous_text_pairs(
         self,
@@ -961,6 +991,9 @@ class CaptureStore:
         errors = 0
         untested = 0
         untested_reasons: Dict[str, int] = {}
+        consecutive_failures = 0
+        still_counting_consec = True
+        last_failure_reason: Optional[str] = None
         cache_hits = 0
         clusters: Dict[str, Dict[str, Any]] = {}
         p_e2es: List[float] = []
@@ -980,20 +1013,42 @@ class CaptureStore:
                 cache_hits += 1
 
             eff, ft = _effective_diff(r)
-            # Treat explicit `untested` rows (and legacy 429/timeout error rows) as untested,
-            # never letting candidate availability/burst issues drag down correctness parity.
+            # Treat explicit `untested` rows (and legacy 429 / 5xx / timeout / connection error rows)
+            # as untested so server crashes or outages never drag down model quality parity.
             is_untested = eff == "untested"
             if not is_untested and eff == "error" and r["human_verdict"] is None:
                 http_st = int(r["cand_http_status"] or 0)
                 err_txt = str(r["cand_error"] or "")
-                if http_st in {429, 504} or "Timeout" in err_txt or "timed out" in err_txt.lower():
+                err_low = err_txt.lower()
+                if http_st == 504 or "timeout" in err_low or "timed out" in err_low:
                     is_untested = True
-                    ft = "candidate_timeout" if ("Timeout" in err_txt or "timed out" in err_txt.lower() or http_st == 504) else "candidate_busy"
+                    ft = "candidate_timeout"
+                elif http_st == 429:
+                    is_untested = True
+                    ft = "candidate_busy"
+                elif http_st >= 500 or http_st == 0 or "connect" in err_low or "unreachable" in err_low or "bad gateway" in err_low:
+                    is_untested = True
+                    ft = "candidate_unavailable"
 
             if is_untested:
                 untested += 1
                 untested_reasons[ft] = untested_reasons.get(ft, 0) + 1
+                if still_counting_consec:
+                    if ft in {"candidate_unavailable", "candidate_busy", "candidate_timeout"}:
+                        consecutive_failures += 1
+                        if last_failure_reason is None:
+                            last_failure_reason = ft
+                    else:
+                        still_counting_consec = False
                 continue
+
+            if still_counting_consec:
+                if eff == "error":
+                    consecutive_failures += 1
+                    if last_failure_reason is None:
+                        last_failure_reason = ft
+                else:
+                    still_counting_consec = False
 
             if r["primary_e2e_ms"] is not None:
                 p_e2es.append(float(r["primary_e2e_ms"]))
@@ -1124,6 +1179,13 @@ class CaptureStore:
             "errors": errors,
             "untested": untested,
             "untested_reasons": untested_reasons,
+            "consecutive_candidate_failures": consecutive_failures,
+            "candidate_down_warning": (
+                f"Candidate looks down — last {consecutive_failures} consecutive shadow requests failed "
+                f"({last_failure_reason or 'candidate_unavailable'}). Check if the server is running."
+                if consecutive_failures >= 3
+                else None
+            ),
             "cache_hits": cache_hits,
             "parity_pct": parity_pct,
             "verdict": verdict,

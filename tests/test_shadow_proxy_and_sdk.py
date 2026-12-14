@@ -945,3 +945,154 @@ async def test_pricing_unknown_presets_test_connection_and_malformed_upload(tmp_
         p_srv.shutdown()
         p_srv.server_close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_studio_live_sse_events_and_no_store_headers(tmp_path: Path):
+    """Regression for QA-1: /api/events pushes live SSE updates and /api/* disables browser caching."""
+    db_path = tmp_path / "live_sse.db"
+    store = CaptureStore(db_path)
+    cfg = ShadowConfig(db_path=str(db_path))
+    app = create_shadow_app(config=cfg, store=store)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1. /api/summary must send Cache-Control: no-store
+            sum_r = await client.get("/api/summary")
+            assert sum_r.status == 200
+            assert "no-store" in sum_r.headers.get("Cache-Control", "").lower()
+
+            # 2. app.js must subscribe to /api/events and use cache: "no-store"
+            js_txt = await (await client.get("/static/app.js")).text()
+            assert 'new EventSource("/api/events")' in js_txt
+            assert 'cache: "no-store"' in js_txt
+
+            # 3. /api/events receives live SSE push as soon as a capture is inserted
+            async with client.get("/api/events") as ev_resp:
+                assert ev_resp.status == 200
+                first_line = await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+                assert b": connected" in first_line
+                # Consume blank line after SSE comment
+                await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+
+                # Trigger a store mutation (as happens when a proxied request completes)
+                store.insert_capture(
+                    primary_label="Primary",
+                    primary_url="https://api.deepseek.com/v1",
+                    primary_model="deepseek-flash",
+                    messages=[{"role": "user", "content": "ping"}],
+                    primary_content="pong",
+                )
+
+                ev_line = await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+                data_line = await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+                assert ev_line.strip() == b"event: update"
+                assert b'"type":"capture"' in data_line
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_path: Path):
+    """Regression for QA-2: candidate HTTP 502 crash marks rows untested/candidate_unavailable without flipping parity."""
+    from quantserve.shadow.replay import mirror_capture_to_candidates
+
+    c_state = {"down": False}
+
+    class CrashableCandidateHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if c_state["down"]:
+                self.send_response(502)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps({
+                "id": "cmpl_ok",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    c_srv = ThreadingHTTPServer(("127.0.0.1", 0), CrashableCandidateHandler)
+    threading.Thread(target=c_srv.serve_forever, daemon=True).start()
+    c_url = f"http://127.0.0.1:{c_srv.server_address[1]}/v1"
+
+    db_path = tmp_path / "qa2_outage.db"
+    store = CaptureStore(db_path)
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="DeepSeek", base_url="https://api.deepseek.com/v1", model="deepseek-flash"),
+        candidates=[EndpointTarget(label="Local Qwen4", base_url=c_url, model="qwen4-35b")],
+        db_path=str(db_path),
+    )
+
+    try:
+        # 3 clean matches while candidate is healthy
+        for i in range(3):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"ok {i}"}],
+                primary_content='{"ok": true}',
+                primary_e2e_ms=100.0,
+            )
+            await mirror_capture_to_candidates(
+                store=store,
+                config=cfg,
+                capture_id=cid,
+                messages=[{"role": "user", "content": f"ok {i}"}],
+                primary_content='{"ok": true}',
+                primary_tool_calls=[],
+                primary_e2e_ms=100.0,
+            )
+
+        # Candidate crashes with empty HTTP 502 for the next 4 shadows
+        c_state["down"] = True
+        for i in range(4):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"outage {i}"}],
+                primary_content='{"ok": true}',
+                primary_e2e_ms=100.0,
+            )
+            await mirror_capture_to_candidates(
+                store=store,
+                config=cfg,
+                capture_id=cid,
+                messages=[{"role": "user", "content": f"outage {i}"}],
+                primary_content='{"ok": true}',
+                primary_tool_calls=[],
+                primary_e2e_ms=100.0,
+            )
+
+        summary = store.get_summary(candidate_label="Local Qwen4")
+        assert summary["compared"] == 3
+        assert summary["matched"] == 3
+        assert summary["errors"] == 0
+        assert summary["untested"] == 4
+        assert summary["untested_reasons"].get("candidate_unavailable") == 4
+        assert summary["consecutive_candidate_failures"] == 4
+        assert summary["candidate_down_warning"] and "Candidate looks down" in summary["candidate_down_warning"]
+        assert summary["parity_pct"] == 100.0
+        assert summary["verdict"] == "READY_TO_SWITCH"
+        # Verify descriptive error text on empty HTTP 502 (QA-3)
+        latest_id = store.list_captures(limit=1)["items"][0]["id"]
+        det = store.get_capture_detail(latest_id)
+        err_msg = det["candidates"][0]["error"]
+        assert "Candidate unreachable" in err_msg and "HTTP 502" in err_msg and "is the server running?" in err_msg
+    finally:
+        c_srv.shutdown()
+        c_srv.server_close()
+        store.close()

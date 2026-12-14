@@ -55,6 +55,7 @@
 
   async function api(path, opts = {}) {
     const res = await fetch(path, {
+      cache: "no-store",
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
     });
@@ -130,7 +131,21 @@
     );
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
-    const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (candidate busy/timeout)` : "";
+    const reasonLabels = {
+      primary_empty: "primary returned empty",
+      candidate_unavailable: "candidate unreachable",
+      candidate_timeout: "candidate timeout",
+      candidate_busy: "candidate busy",
+      spend_limit: "daily spend cap",
+    };
+    const rEntries = Object.entries(s.untested_reasons || {}).filter(([, v]) => Number(v) > 0);
+    let untestedReasonTxt = "skipped";
+    if (rEntries.length === 1) {
+      untestedReasonTxt = reasonLabels[rEntries[0][0]] || rEntries[0][0].replace(/_/g, " ");
+    } else if (rEntries.length > 1) {
+      untestedReasonTxt = rEntries.map(([k, v]) => `${v} ${reasonLabels[k] || k.replace(/_/g, " ")}`).join(", ");
+    }
+    const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
@@ -219,6 +234,16 @@
       if (failovers > 0) parts.push(`429→Cand: ${failovers}`);
       quotaEl.textContent = parts.join(" · ");
       quotaEl.classList.toggle("accent-green", savedTok > 0 || loopsBlocked > 0 || failovers > 0);
+    }
+
+    const downBanner = $("candidate-down-banner");
+    if (downBanner) {
+      if (s.candidate_down_warning) {
+        $("candidate-down-text").textContent = `⚠ ${s.candidate_down_warning}`;
+        downBanner.classList.remove("hidden");
+      } else {
+        downBanner.classList.add("hidden");
+      }
     }
 
     // Failure cluster pills
@@ -461,20 +486,46 @@
     renderCaptureList(data.items || []);
   }
 
+  let _refreshInFlight = false;
+  let _refreshPending = false;
+  let _refreshTimer = null;
+
   async function refreshAll() {
-    const params = new URLSearchParams();
-    if (state.candidate) params.set("candidate", state.candidate);
-    params.set("monthly_volume", String(state.monthlyVolume));
-    const summary = await api(`/api/summary?${params.toString()}`);
-    renderSummary(summary);
-    await refreshCaptures();
-    await refreshSessions();
-    if (state.selectedId) {
-      try {
-        const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
-        renderDetail(d);
-      } catch {}
+    if (_refreshInFlight) {
+      _refreshPending = true;
+      return;
     }
+    _refreshInFlight = true;
+    try {
+      const params = new URLSearchParams();
+      if (state.candidate) params.set("candidate", state.candidate);
+      params.set("monthly_volume", String(state.monthlyVolume));
+      const summary = await api(`/api/summary?${params.toString()}`);
+      renderSummary(summary);
+      await Promise.allSettled([refreshCaptures(), refreshSessions()]);
+      if (state.selectedId) {
+        try {
+          const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
+          renderDetail(d);
+        } catch {}
+      }
+    } catch (err) {
+      console.warn("QuantServe Studio refresh failed:", err);
+    } finally {
+      _refreshInFlight = false;
+      if (_refreshPending) {
+        _refreshPending = false;
+        scheduleRefresh(150);
+      }
+    }
+  }
+
+  function scheduleRefresh(delayMs = 150) {
+    if (_refreshTimer !== null) return;
+    _refreshTimer = setTimeout(() => {
+      _refreshTimer = null;
+      refreshAll();
+    }, delayMs);
   }
 
   async function setVerdict(verdict) {
@@ -764,6 +815,7 @@
   $("btn-mark-clear").addEventListener("click", () => setVerdict("clear"));
 
   $("btn-config").addEventListener("click", openConfigModal);
+  if ($("btn-down-configure")) $("btn-down-configure").addEventListener("click", openConfigModal);
   $("btn-discover").addEventListener("click", scanLocalServers);
   if ($("cfg-p-preset")) $("cfg-p-preset").addEventListener("change", (e) => applyPreset("primary", e.target.value));
   if ($("cfg-c-preset")) $("cfg-c-preset").addEventListener("change", (e) => applyPreset("candidate", e.target.value));
@@ -992,10 +1044,49 @@
     }
   });
 
-  // Initial Load & Gentle Polling
+  // Initial Load, Real-Time SSE Push (/api/events), Focus Refresh & Fallback Polling
   updateSnippets();
   refreshAll();
-  setInterval(() => {
-    if (document.visibilityState === "visible") refreshAll().catch(() => {});
-  }, 5000);
+
+  let _evtSrc = null;
+  let _sseRetryTimer = null;
+  function connectLiveEvents() {
+    if (typeof EventSource === "undefined") return;
+    if (_evtSrc) {
+      try { _evtSrc.close(); } catch {}
+      _evtSrc = null;
+    }
+    try {
+      const es = new EventSource("/api/events");
+      _evtSrc = es;
+      es.addEventListener("update", () => scheduleRefresh(120));
+      es.onmessage = () => scheduleRefresh(120);
+      es.onerror = () => {
+        if (_evtSrc === es) {
+          try { es.close(); } catch {}
+          _evtSrc = null;
+        }
+        if (_sseRetryTimer === null) {
+          _sseRetryTimer = setTimeout(() => {
+            _sseRetryTimer = null;
+            connectLiveEvents();
+          }, 3000);
+        }
+      };
+    } catch {}
+  }
+  connectLiveEvents();
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") scheduleRefresh(0);
+  });
+  window.addEventListener("focus", () => scheduleRefresh(0));
+  window.addEventListener("beforeunload", () => {
+    if (_evtSrc) {
+      try { _evtSrc.close(); } catch {}
+    }
+  });
+
+  // Fallback polling runs even if SSE disconnects or the window was backgrounded
+  setInterval(() => scheduleRefresh(0), 3000);
 })();
