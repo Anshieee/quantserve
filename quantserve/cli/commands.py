@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import threading
 import time
 from typing import Any, List
@@ -43,8 +44,9 @@ from quantserve.shadow.config import (
     EndpointTarget,
     ShadowConfig,
     check_primary_env_warning,
-    detect_primary_from_env,
+    detect_all_primaries_from_env,
     discover_local_servers,
+    get_cloud_provider_preset,
     infer_provider_env_for_url,
     is_private_or_local_url,
     load_shadow_config,
@@ -126,22 +128,69 @@ def cmd_init(args: Any) -> int:
     """Quick setup wizard: auto-detects provider API keys & local LLM servers and writes quantserve.yaml."""
     cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
     existed = cfg_path.is_file()
+    backup_path: Path | None = None
+    if existed:
+        if not getattr(args, "json", False) and not getattr(args, "force", False) and os.sys.stdin.isatty():
+            try:
+                ans = input(f"{cfg_path} already exists. Overwrite (backup will be saved to {cfg_path}.bak)? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans not in {"y", "yes"}:
+                console.print(f"[yellow]Kept existing {cfg_path} unchanged.[/yellow]")
+                return 0
     cfg = load_shadow_config(cfg_path)
     found = asyncio.run(discover_local_servers())
     warnings: List[str] = []
 
-    # Auto-select Primary provider based on provider env vars actually present in the environment
-    # when starting fresh and user did not pass explicit --primary-url / --primary-model.
-    explicit_primary = bool(getattr(args, "primary_url", None) or getattr(args, "primary_model", None))
+    # Select Primary via --primary-preset, or auto-detect from environment (prompting in TTY if multiple keys exist)
+    explicit_preset = getattr(args, "primary_preset", None)
+    explicit_primary = bool(explicit_preset or getattr(args, "primary_url", None) or getattr(args, "primary_model", None))
     detected_provider: str | None = None
-    if not existed and not explicit_primary:
-        detected = detect_primary_from_env()
-        if detected is not None:
-            detected_provider, cfg.primary = detected
+    available_env_providers: List[str] = []
+    if explicit_preset:
+        preset_match = get_cloud_provider_preset(explicit_preset)
+        if preset_match is None:
+            raise ValueError(f"Unknown --primary-preset '{explicit_preset}'")
+        detected_provider, cfg.primary = preset_match
+    elif not existed and not explicit_primary:
+        detected_all = detect_all_primaries_from_env()
+        available_env_providers = [slug for slug, _name, _ep in detected_all]
+        if len(detected_all) == 1:
+            _slug, detected_provider, cfg.primary = detected_all[0]
+        elif len(detected_all) > 1:
+            chosen_idx = 0
+            if not getattr(args, "json", False) and os.sys.stdin.isatty():
+                console.print("[bold]Multiple provider API keys detected in environment:[/bold]")
+                for idx, (slug, name, ep) in enumerate(detected_all, start=1):
+                    console.print(f"  [{idx}] {name} ({ep.model})  --primary-preset {slug}")
+                try:
+                    raw_choice = input(f"Choose Primary provider [1-{len(detected_all)}, default 1]: ").strip()
+                    if raw_choice.isdigit() and 1 <= int(raw_choice) <= len(detected_all):
+                        chosen_idx = int(raw_choice) - 1
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            _slug, detected_provider, cfg.primary = detected_all[chosen_idx]
 
     if found:
         first = found[0]
-        model = first["models"][0] if first["models"] else "local-model"
+        local_models = first.get("models") or []
+        model = local_models[0] if local_models else "local-model"
+        if (
+            len(local_models) > 1
+            and not getattr(args, "candidate_model", None)
+            and not getattr(args, "candidate_url", None)
+            and not getattr(args, "json", False)
+            and os.sys.stdin.isatty()
+        ):
+            console.print(f"[bold]{first['name']} ({first['base_url']}) serves {len(local_models)} models:[/bold]")
+            for idx, m_id in enumerate(local_models[:12], start=1):
+                console.print(f"  [{idx}] {m_id}")
+            try:
+                raw_m = input(f"Choose Candidate model [1-{min(12, len(local_models))}, default 1]: ").strip()
+                if raw_m.isdigit() and 1 <= int(raw_m) <= min(12, len(local_models)):
+                    model = local_models[int(raw_m) - 1]
+            except (EOFError, KeyboardInterrupt):
+                pass
         cfg.candidates = [
             EndpointTarget(
                 label=f"{first['name']} ({model})",
@@ -183,13 +232,19 @@ def cmd_init(args: Any) -> int:
     if env_warn:
         warnings.append(env_warn)
 
+    if existed:
+        backup_path = cfg_path.with_name(f"{cfg_path.name}.bak")
+        shutil.copy2(cfg_path, backup_path)
+
     saved = save_shadow_config(cfg, cfg_path)
     if getattr(args, "json", False):
         print(
             json.dumps(
                 {
                     "saved": str(saved),
+                    "backup": str(backup_path) if backup_path else None,
                     "detected_primary_provider": detected_provider,
+                    "available_env_providers": available_env_providers,
                     "discovered_local": found,
                     "warnings": warnings,
                     "config": cfg.model_dump(mode="json"),
@@ -199,9 +254,14 @@ def cmd_init(args: Any) -> int:
         )
         return 0
 
+    if backup_path:
+        console.print(f"[dim]Backed up previous config to {backup_path}[/dim]")
     console.print(f"[bold green]Wrote {saved}[/bold green]")
     if detected_provider:
-        console.print(f"Auto-selected Primary from environment: [cyan]{detected_provider}[/cyan] -> {cfg.primary.model}")
+        console.print(f"Primary: [cyan]{detected_provider}[/cyan] -> {cfg.primary.model}")
+        if len(available_env_providers) > 1:
+            others = ", ".join(available_env_providers)
+            console.print(f"[dim]Other provider keys detected ({others}); switch anytime with --primary-preset <name>.[/dim]")
     else:
         console.print(f"Primary: [cyan]{cfg.primary.label}[/cyan] ({cfg.primary.model} @ {cfg.primary.base_url})")
     if found:

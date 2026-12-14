@@ -216,9 +216,31 @@ def test_init_auto_detects_provider_env_key_and_warns_when_missing(tmp_path: Pat
     assert out1["config"]["primary"]["base_url"] == "https://api.deepseek.com/v1"
     assert out1["warnings"] == []
 
+    # With BOTH DEEPSEEK_API_KEY and OPENROUTER_API_KEY set, prefers direct/lower-cost DeepSeek over OpenRouter
+    # AND lists all available providers; --primary-preset overrides explicitly (QA-12)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-or")
+    cfg_both = tmp_path / "both.yaml"
+    assert cli_main(["init", "--config", str(cfg_both), "--json"]) == 0
+    out_both = json.loads(capsys.readouterr().out)
+    assert out_both["config"]["primary"]["base_url"] == "https://api.deepseek.com/v1"
+    assert "deepseek" in out_both["available_env_providers"] and "openrouter" in out_both["available_env_providers"]
+
+    cfg_or = tmp_path / "or.yaml"
+    assert cli_main(["init", "--config", str(cfg_or), "--primary-preset", "openrouter", "--json"]) == 0
+    out_or = json.loads(capsys.readouterr().out)
+    assert out_or["config"]["primary"]["base_url"] == "https://openrouter.ai/api/v1"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
     # When NO key is set, warn clearly that the primary API key env var is unset
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     cfg2 = tmp_path / "nokey.yaml"
     assert cli_main(["init", "--config", str(cfg2), "--json"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert any("OPENAI_API_KEY" in w and "not set" in w for w in out2["warnings"])
+
+    # Re-running init on an existing config writes a .bak backup before overwriting (QA-13)
+    cfg2.write_text("# custom user edit\nport: 9090\n", encoding="utf-8")
+    assert cli_main(["init", "--config", str(cfg2), "--json"]) == 0
+    out_bak = json.loads(capsys.readouterr().out)
+    bak_file = Path(out_bak["backup"])
+    assert bak_file.is_file() and "# custom user edit" in bak_file.read_text(encoding="utf-8")
