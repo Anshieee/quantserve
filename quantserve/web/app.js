@@ -121,14 +121,23 @@
     }
 
     // KPI Cards
+    const queuedCnt = Number(s.queued_count || 0);
     $("kpi-parity").textContent = s.compared > 0 ? `${s.parity_pct.toFixed(1)}%` : "—";
     const badge = $("kpi-verdict-badge");
-    badge.textContent = (s.verdict || "NO_DATA").replace(/_/g, " ");
-    badge.className = "verdict-pill " + (
-      s.verdict === "READY_TO_SWITCH" ? "ok" :
-      s.verdict === "REVIEW_DIVERGENCES" ? "warn" :
-      s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
-    );
+    if (queuedCnt > 0) {
+      badge.textContent = `TESTING (${queuedCnt} QUEUED)`;
+      badge.className = "verdict-pill neutral";
+    } else if (s.verdict === "READY_TO_SWITCH" && s.compared > 0 && s.compared < 5) {
+      badge.textContent = `LOW SAMPLE (${s.compared} TESTED)`;
+      badge.className = "verdict-pill warn";
+    } else {
+      badge.textContent = (s.verdict || "NO_DATA").replace(/_/g, " ");
+      badge.className = "verdict-pill " + (
+        s.verdict === "READY_TO_SWITCH" ? "ok" :
+        s.verdict === "REVIEW_DIVERGENCES" ? "warn" :
+        s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
+      );
+    }
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
     const reasonLabels = {
@@ -146,7 +155,10 @@
       untestedReasonTxt = rEntries.map(([k, v]) => `${v} ${reasonLabels[k] || k.replace(/_/g, " ")}`).join(", ");
     }
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
-    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
+    const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
+    $("kpi-sub-parity").textContent = queuedCnt > 0
+      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged) · ${queuedCnt} queued${untestedPart}`
+      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}${queuedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     const priceActionEl = $("kpi-pricing-action");
@@ -272,7 +284,10 @@
     list.innerHTML = items.map((it) => {
       const sel = it.id === state.selectedId ? " selected" : "";
       const verdictIcon = it.human_verdict === "acceptable" ? " 👍" : (it.human_verdict === "regression" ? " 👎" : "");
-      const latTxt = it.candidate_e2e_ms ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms` : "pending";
+      const qPos = it.queue_position;
+      const latTxt = it.candidate_e2e_ms
+        ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms`
+        : (qPos === 0 ? "running…" : (qPos > 0 ? `queued (${qPos} ahead)` : "pending"));
       return `
         <div class="capture-row${sel}" data-id="${esc(it.id)}" role="option" aria-selected="${it.id === state.selectedId}">
           <div class="row-top">
@@ -342,7 +357,9 @@
 
     $("detail-id").textContent = detail.id;
     const badge = $("detail-failure-badge");
-    badge.textContent = cand ? cand.failure_type : "pending";
+    const qPos = detail.queue_position;
+    const isQueued = !cand && qPos !== null && qPos !== undefined;
+    badge.textContent = cand ? cand.failure_type : (isQueued ? (qPos === 0 ? "running" : `queued (${qPos} ahead)`) : "pending");
     badge.className = `status-badge ${effStatus}`;
     $("detail-cache-badge").classList.toggle("hidden", !(cand && cand.from_cache));
 
@@ -367,12 +384,14 @@
 
     // Side-by-side Primary vs Candidate
     $("primary-model-tag").textContent = `${detail.primary.model}`;
-    $("candidate-model-tag").textContent = cand ? `${cand.model}` : "not mirrored";
+    $("candidate-model-tag").textContent = cand ? `${cand.model}` : (isQueued ? "queued" : "not mirrored");
     const missingKeys = (cand && cand.diff_details && cand.diff_details.json_diff && cand.diff_details.json_diff.missing_keys) || [];
     $("primary-output").innerHTML = formatOutputBlock(detail.primary.content, detail.primary.tool_calls);
     $("candidate-output").innerHTML = cand
       ? (cand.error ? `<span style="color:var(--red);">${esc(cand.error)}</span>` : formatOutputBlock(cand.content, cand.tool_calls, missingKeys))
-      : `<div class="mono-muted">Pending — no candidate output yet. Click <strong>Replay Diverged Cases</strong> or <button type="button" id="btn-replay-pending-inline" class="btn btn-sm btn-secondary" style="margin-left:6px;">Replay All Now</button> to test.</div>`;
+      : (isQueued
+          ? `<div class="mono-muted">${qPos === 0 ? "Queued — running on candidate now…" : `Queued — ${qPos} ahead of this one.`} Updates automatically when ready.</div>`
+          : `<div class="mono-muted">Pending — no candidate output yet. Click <strong>Replay Diverged Cases</strong> or <button type="button" id="btn-replay-pending-inline" class="btn btn-sm btn-secondary" style="margin-left:6px;">Replay All Now</button> to test.</div>`);
     const repPendingBtn = $("btn-replay-pending-inline");
     if (repPendingBtn) {
       repPendingBtn.addEventListener("click", async () => {
