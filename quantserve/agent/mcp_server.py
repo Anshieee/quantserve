@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, TextIO
+from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO
 from urllib.parse import urlparse
 
 from quantserve import __version__
@@ -359,10 +359,12 @@ class QuantServeMCPServer:
         config: Optional[ShadowConfig] = None,
         store: Optional[CaptureStore] = None,
         audit_stream: Optional[TextIO] = None,
+        notify: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.config = config or load_shadow_config()
         self.store = store or CaptureStore(self.config.db_path)
         self._audit_stream = audit_stream
+        self._notify = notify
 
     def _audit_log(self, event: Dict[str, Any]) -> None:
         stream = self._audit_stream if self._audit_stream is not None else sys.stderr
@@ -456,7 +458,9 @@ class QuantServeMCPServer:
 
             t0 = time.perf_counter()
             try:
-                payload = await self._call_tool(tool_name, args)
+                meta = params.get("_meta")
+                token = meta.get("progressToken") if isinstance(meta, dict) else None
+                payload = await self._call_tool(tool_name, args, progress_token=token)
                 self._audit_log(
                     {
                         "event": "mcp_tool_call",
@@ -514,7 +518,9 @@ class QuantServeMCPServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    async def _call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_tool(
+        self, name: str, args: Dict[str, Any], *, progress_token: Any = None
+    ) -> Dict[str, Any]:
         if name == "quantserve_summary":
             _check_allowed_keys(args, {"candidate", "monthly_volume"}, name)
             cand_label = args.get("candidate")
@@ -572,13 +578,37 @@ class QuantServeMCPServer:
                 cand = self.config.candidates[0]
             else:
                 raise ValueError("No candidate configured. Run `quantserve init` or pass candidate_url & candidate_model.")
-            res = await replay_captures(
-                store=self.store,
-                config=self.config,
-                candidate=cand,
-                only_diverged=only_div,
-                limit=limit,
-            )
+            # Tokens belong to one request. Zero is valid, but JSON booleans are not integers.
+            notify = self._notify if type(progress_token) in (str, int) else None
+            last_sent: Optional[float] = None
+
+            def report(done: int, total: int, _capture_id: str, _outcome: Dict[str, Any]) -> None:
+                nonlocal last_sent
+                if notify is None:
+                    return
+                now = time.monotonic()
+                # Send the first and final counts even for a burst of cache hits.
+                if done != total and last_sent is not None and now - last_sent < 0.25:
+                    return
+                last_sent = now
+                notify({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": progress_token, "progress": done, "total": total},
+                })
+
+            try:
+                res = await replay_captures(
+                    store=self.store,
+                    config=self.config,
+                    candidate=cand,
+                    only_diverged=only_div,
+                    limit=limit,
+                    on_progress=report if notify is not None else None,
+                )
+            finally:
+                # Other rows in asyncio.gather can finish after a sibling fails.
+                notify = None
             return {
                 "replayed": res["replayed"],
                 "cache_hits": res.get("cache_hits", 0),
@@ -595,7 +625,11 @@ def run_stdio_mcp_server(
     stderr: TextIO = sys.stderr,
 ) -> int:
     """Serve strict JSON-RPC 2.0 MCP messages over line-delimited stdio (stdout strictly isolated)."""
-    server = QuantServeMCPServer(config=config, audit_stream=stderr)
+    def send(frame: Dict[str, Any]) -> None:
+        stdout.write(json.dumps(frame, separators=(",", ":")) + "\n")
+        stdout.flush()
+
+    server = QuantServeMCPServer(config=config, audit_stream=stderr, notify=send)
     loop = asyncio.new_event_loop()
     try:
         for line in stdin:
@@ -610,15 +644,13 @@ def run_stdio_mcp_server(
                     "id": None,
                     "error": {"code": -32700, "message": "Parse error: invalid JSON"},
                 }
-                stdout.write(json.dumps(err_resp, separators=(",", ":")) + "\n")
-                stdout.flush()
+                send(err_resp)
                 continue
             # Isolate stdout during handler execution so accidental prints never corrupt JSON-RPC framing
             with contextlib.redirect_stdout(stderr):
                 resp = loop.run_until_complete(server.handle_request(msg))
             if resp is not None:
-                stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
-                stdout.flush()
+                send(resp)
     finally:
         loop.close()
         server.store.close()
