@@ -146,8 +146,13 @@ def test_response_format_json_schema_validation_and_refs() -> None:
     p_ok = json.dumps({"status": "paid", "note": "thanks", "items": [{"sku": "A1", "qty": 2}]})
 
     # Optional nullable field omitted -> valid per schema
-    c_opt = json.dumps({"status": "pending", "items": [{"sku": "A1", "qty": 2}]})
+    c_opt = json.dumps({"status": "paid", "items": [{"sku": "A1", "qty": 2}]})
     assert compare_outputs(p_ok, c_opt, response_format=rf).status == "match"
+
+    # Decision key flip (status: paid -> pending) is caught by QA-39 json_decision_flip
+    c_flip = json.dumps({"status": "pending", "items": [{"sku": "A1", "qty": 2}]})
+    r_flip = compare_outputs(p_ok, c_flip, response_format=rf)
+    assert r_flip.status == "diverged" and r_flip.failure_type == "json_decision_flip"
 
     # Enum violation
     c_bad_enum = json.dumps({"status": "refunded", "note": None, "items": [{"sku": "A1", "qty": 2}]})

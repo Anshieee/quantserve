@@ -269,7 +269,8 @@ def _normalize_single_record(
         if isinstance(raw_tc, list):
             expected_tool_calls = raw_tc
 
-    # QA-19: Transcript-only records where the baseline is the trailing assistant turn
+    # QA-19 / QA-45: Transcript-only records where the baseline is the trailing assistant turn
+    trailing_asst_empty = False
     if not expected_content.strip() and not expected_tool_calls:
         if len(msgs) >= 2 and isinstance(msgs[-1], dict) and str(msgs[-1].get("role") or "").lower() == "assistant":
             last_asst = msgs[-1]
@@ -278,12 +279,18 @@ def _normalize_single_record(
                 expected_content = asst_content
                 expected_tool_calls = asst_tools
                 msgs = msgs[:-1]
+            else:
+                trailing_asst_empty = True
 
     if not expected_content.strip() and not expected_tool_calls:
         if is_hermes_dump and obj.get("error"):
             reason = obj.get("reason") or "request error"
             warnings.append(
                 f"Line {lineno}: Hermes error request dump ({reason}) has no baseline assistant response to compare against; skipped"
+            )
+        elif trailing_asst_empty:
+            warnings.append(
+                f"Line {lineno}: trailing 'assistant' turn is empty (truncated baseline?); skipped"
             )
         else:
             warnings.append(

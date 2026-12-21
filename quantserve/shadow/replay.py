@@ -279,6 +279,7 @@ async def call_candidate_once(
 
         data = resp.json()
         finish_reason: Optional[str] = None
+        reasoning_tok = 0
         if use_anthropic:
             content, tool_calls, prompt_tok, comp_tok = extract_anthropic_response(data)
             stop_reason = data.get("stop_reason")
@@ -292,6 +293,12 @@ async def call_candidate_once(
             usage = data.get("usage") or {}
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             comp_tok = int(usage.get("completion_tokens") or 0)
+            comp_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+            reasoning_tok = int(comp_details.get("reasoning_tokens") or 0)
+            if reasoning_tok == 0 and isinstance(msg, dict):
+                r_txt = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                if isinstance(r_txt, str) and r_txt.strip():
+                    reasoning_tok = max(1, len(r_txt) // 4)
             content = str((msg or {}).get("content") or "")
             tool_calls = (msg or {}).get("tool_calls") or []
             if not isinstance(tool_calls, list):
@@ -330,6 +337,7 @@ async def call_candidate_once(
             "e2e_ms": e2e_ms,
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
+            "reasoning_tokens": reasoning_tok,
             "finish_reason": finish_reason,
             "cost_usd": cost_usd,
             "error": None,
@@ -580,6 +588,8 @@ async def mirror_capture_to_candidates(
             candidate_finish_reason=res.get("finish_reason"),
             candidate_completion_tokens=int(res.get("completion_tokens") or 0),
             candidate_http_status=res.get("status"),
+            candidate_reasoning_tokens=int(res.get("reasoning_tokens") or 0),
+            candidate_max_tokens=forwarded.get("max_tokens") or forwarded.get("max_completion_tokens"),
             tools_schema=tools,
             response_format=(extra_params or {}).get("response_format"),
         )
